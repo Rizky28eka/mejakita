@@ -1,0 +1,79 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Hanya bangun artefak, jangan buat rilis
+        type: boolean
+        default: true
+permissions:
+  contents: write
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      elixir: ${{ steps.flags.outputs.elixir }}
+      flutter: ${{ steps.flags.outputs.flutter }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: flags
+        run: |
+          if test -f backend/mix.exs; then echo "elixir=true" >> "$GITHUB_OUTPUT"; else echo "elixir=false" >> "$GITHUB_OUTPUT"; fi
+          if test -f tablet/pubspec.yaml; then echo "flutter=true" >> "$GITHUB_OUTPUT"; else echo "flutter=false" >> "$GITHUB_OUTPUT"; fi
+  backend:
+    needs: detect
+    if: needs.detect.outputs.elixir == 'true'
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: backend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with: { elixir-version: '1.20', otp-version: '29' }
+      - name: Jalankan PostgreSQL bawaan runner
+        run: |
+          sudo systemctl start postgresql.service
+          sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'postgres'"
+      - run: mix deps.get
+      - run: mix test
+      - run: git archive --format=tar.gz -o ../mejakita-backend-src.tar.gz HEAD:backend
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backend
+          path: mejakita-backend-src.tar.gz
+          if-no-files-found: error
+  tablet:
+    needs: detect
+    if: needs.detect.outputs.flutter == 'true'
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: tablet } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: subosito/flutter-action@v2
+        with: { channel: stable }
+      - run: flutter pub get
+      - run: flutter build apk --debug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tablet
+          path: tablet/build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error
+  release:
+    needs: [detect, backend, tablet]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && github.ref_type == 'tag' && inputs.dry_run != true }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+        continue-on-error: true
+      - name: Buat GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes
